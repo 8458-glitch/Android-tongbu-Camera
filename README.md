@@ -1,4 +1,29 @@
-# RecSyncNG
+# 同步录像（RecSyncNG 中文定制版）
+
+基于开源项目 **RecSyncNG** 二次开发的安卓多机位毫秒级同步录像 App，专为**手语多机位采集**（正面 + 左侧面 / 右侧面）等场景优化。
+
+## 项目来源与致谢（Attribution）
+
+本项目遵循原仓库的 **Apache-2.0 License** 开源协议，完整保留上游版权与许可文件（见 [LICENSE](LICENSE) 与 [LICENSE_GOOGLE_RESEARCH](LICENSE_GOOGLE_RESEARCH)），并基于以下优秀开源项目二次开发：
+
+* **直接上游**：[DFKI-SignLanguage/RecSyncNG](https://github.com/DFKI-SignLanguage/RecSyncNG)（德国人工智能研究中心 DFKI 手语研究组）
+* **原始多机位项目**：[MobileRoboticsSkoltech/RecSync-android](https://github.com/MobileRoboticsSkoltech/RecSync-android)（Skoltech Mobile Robotics Lab）
+* **底层同步库**：[google-research/libsoftwaresync](https://github.com/google-research/libsoftwaresync)（Google Research）
+
+## 本版本新增与优化功能
+
+* **全中文界面与交互重排**：桌面应用名改为「同步录像」，右侧控制栏支持上下滑动，常用参数（开始录像、主机状态、帧率、快门速度、感光度 ISO、锁定焦距）置顶。
+* **同一 Wi-Fi 自动配对**：新增局域网 UDP 广播发现（`LanDiscoveryHelper`）与「局域网配对」弹窗，两台手机连同一 Wi-Fi 即可自动配对（亦支持手动输入主机 IP 或无网单机预览）。
+* **真帧率切换与同步**：支持 `24 / 30 / 60 fps` 切换并通过 Camera2 `SessionConfiguration` 实际生效，同时同步下发至所有从机并更新相位周期。
+* **默认连续自动对焦 + 一键锁焦**：默认开启 `CONTINUOUS_VIDEO` 连续自动对焦，点击「锁定焦距」可锁死当前焦距并同步给从机。
+* **机位名称与取景框状态浮层**：支持预设「正面 / 左侧面 / 右侧面」及自定义机位名（写入视频与 CSV 文件名），取景框右上角实时显示机位名、Wi-Fi 名称、同步延迟与实时帧率。
+* **Sony 风格四边红色录像框**：录像时主机和从机取景框四周同步显示完整红框与左上角 `● REC` 指示标。
+* **录完自动入相册 & 主机一键拉取从机视频**：录像结束后自动刷新进系统图库；仅在主机端弹窗询问是否通过局域网 HTTP 将从机刚录制的 `.mp4` 与 `.csv` 同步回传至主机并加入主机相册。
+* **全新定制图标**：反重力流光风格猫耳双镜头相机图标。
+
+---
+
+# RecSyncNG (Original README)
 
 RecSyncNG is a video recording app with sub-millisecond synchronization accuracy for multiple Android smartphones,
 useful for creating affordable and easy-to-setup multi-view camera systems for robotics, SLAM, 3D-reconstruction, panorama stitching.

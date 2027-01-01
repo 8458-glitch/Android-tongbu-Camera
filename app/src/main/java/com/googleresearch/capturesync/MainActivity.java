@@ -24,8 +24,10 @@ import static android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE;
 import android.Manifest.permission;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.ImageFormat;
@@ -41,17 +43,24 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.CamcorderProfile;
 import android.media.MediaCodec;
 import android.media.MediaRecorder;
+import android.media.MediaScannerConnection;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.provider.Settings;
+import android.text.InputType;
 import android.util.Log;
+import android.util.Range;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.Surface;
@@ -60,6 +69,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.SeekBar;
 import android.widget.SeekBar.OnSeekBarChangeListener;
@@ -67,15 +77,25 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.googleresearch.capturesync.softwaresync.CSVLogger;
+import com.googleresearch.capturesync.softwaresync.LanDiscoveryHelper;
+import com.googleresearch.capturesync.softwaresync.NetworkHelpers;
 import com.googleresearch.capturesync.softwaresync.SoftwareSyncLeader;
 import com.googleresearch.capturesync.softwaresync.TimeUtils;
 import com.googleresearch.capturesync.softwaresync.phasealign.PeriodCalculator;
 import com.googleresearch.capturesync.softwaresync.phasealign.PhaseConfig;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -161,7 +181,7 @@ public class MainActivity extends Activity {
     private CSVLogger mLogger;
 
     private boolean permissionsGranted = false;
-    private boolean isAutofocusStarted = false;
+    private boolean isFocusLocked = false;
     // Phase config file to use for phase alignment, configs are located in the raw folder.
     private final int phaseConfigFile = R.raw.default_phaseconfig;
 
@@ -187,6 +207,9 @@ public class MainActivity extends Activity {
     private int lastOrientation = Configuration.ORIENTATION_UNDEFINED;
 
     // UI controls.
+    private Button lanPairButton;
+    private Button cameraNameButton;
+    private Button fpsSelectButton;
     private Button captureStillButton;
     private Button getPeriodButton;
     private Button phaseAlignButton;
@@ -198,7 +221,34 @@ public class MainActivity extends Activity {
     private TextView sensorSensitivityTextView;
     private TextView softwaresyncStatusTextView;
     private TextView phaseTextView;
+    private TextView viewfinderHudTextView;
+    private View recordingBorderView;
+    private TextView recordingRecBadge;
     private Float currentFocusDistance = 0.0f;
+    private int currentTargetFps = REC_FPS;
+    private String cameraPositionName = "未命名机位";
+    private String lastCsvPath = null;
+    private static final String PREFS_NAME = "RecSyncPrefs";
+    private static final String KEY_CAMERA_NAME = "camera_position_name";
+
+    // LAN pairing state & remote websocket server.
+    private enum PairMode { AUTO, FORCE_LEADER, FORCE_CLIENT }
+    private volatile PairMode currentPairMode = PairMode.AUTO;
+    private volatile InetAddress manualLeaderAddress = null;
+    private Javalin remoteWsServer = null;
+
+    // Real-time FPS & HUD updater.
+    private long fpsWindowStartNs = 0L;
+    private int fpsFrameCount = 0;
+    private volatile double currentFps = 0.0;
+    private final Handler hudHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hudUpdateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            updateViewfinderHud();
+            hudHandler.postDelayed(this, 1000);
+        }
+    };
 
     // Local variables tracking current manual exposure and sensitivity values.
     private long currentSensorExposureTimeNs = seekBarValueToExposureNs(10);
@@ -248,7 +298,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Log.v(TAG, "onCreate");
-        Toast.makeText(this, "RecSyncNG: creating ...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "同步相机：正在启动...", Toast.LENGTH_SHORT).show();
 
         periodCalculator = new PeriodCalculator();
         //checkPermissions();
@@ -258,36 +308,68 @@ public class MainActivity extends Activity {
         } else {
             // Wait for user to finish permissions before setting up the app.
         }
-        Toast.makeText(this, "RecSyncNG: initializing SyncController ...", Toast.LENGTH_SHORT).show();
+    }
 
-        softwareSyncController =
-                new SoftwareSyncController(this, phaseAlignController, softwaresyncStatusTextView);
-
-        if(softwareSyncController.isLeader()) {
-            Toast.makeText(this, "Starting websocket", Toast.LENGTH_SHORT).show();
-            Javalin jwsObj = Javalin.create().start(7867);
-            jwsObj.ws("/remotecon", ws -> {
+    private synchronized void ensureRemoteWsServerStarted() {
+        if (remoteWsServer != null) {
+            return;
+        }
+        try {
+            remoteWsServer = Javalin.create().start(7867);
+            remoteWsServer.ws("/remotecon", ws -> {
                 ws.onConnect(ctx -> {
-                    String msg = "Remote controller connected." ;
+                    String msg = "电脑中控已连接";
                     Log.i(TAG, msg);
-                    runOnUiThread(() -> {Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();});
+                    runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
                 });
                 ws.onClose(ctx -> {
-                    String msg = "Remote controller Disconnected." ;
+                    String msg = "电脑中控已断开";
                     Log.i(TAG, msg);
-                    runOnUiThread(() -> {Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();});
+                    runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
                 });
                 ws.onMessage(this::handleWebSocketMsg);
                 ws.onError(ctx -> {
-                    String msg = "Remote controller: web socket error.";
+                    String msg = "电脑中控连接出错";
                     Log.i(TAG, msg);
-                    runOnUiThread(() -> {Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();});
+                    runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
                 });
-
             });
+            // Endpoint for Clients to sync recorded MP4/CSV directly to the Leader phone.
+            remoteWsServer.post("/sync_video", ctx -> {
+                String encodedName = ctx.header("X-File-Name");
+                String fileType = ctx.header("X-File-Type");
+                if (encodedName == null || encodedName.isEmpty()) {
+                    ctx.status(400).result("Missing X-File-Name");
+                    return;
+                }
+                String fileName = URLDecoder.decode(encodedName, "UTF-8");
+                // Sanitize filename to prevent path traversal.
+                fileName = new File(fileName).getName();
+                File sdcard = Environment.getExternalStorageDirectory();
+                Path targetDir = "csv".equals(fileType)
+                        ? Files.createDirectories(Paths.get(sdcard.getAbsolutePath(), REC_SUBDIR_NAME))
+                        : Files.createDirectories(Paths.get(sdcard.getAbsolutePath(), REC_SUBDIR_NAME, "VID"));
+                File outFile = new File(targetDir.toFile(), fileName);
+                try (InputStream in = ctx.req.getInputStream();
+                     FileOutputStream out = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[16384];
+                    int len;
+                    while ((len = in.read(buf)) != -1) {
+                        out.write(buf, 0, len);
+                    }
+                }
+                final String savedName = fileName;
+                final String savedPath = outFile.getAbsolutePath();
+                if (!"csv".equals(fileType)) {
+                    scanFileToGallery(savedPath);
+                    runOnUiThread(() -> Toast.makeText(
+                            this, "已收到从机视频并加入相册：" + savedName, Toast.LENGTH_LONG).show());
+                }
+                ctx.status(200).result("OK");
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "WebSocket server start skipped or failed", e);
         }
-
-
     }
 
     /*
@@ -374,24 +456,34 @@ public class MainActivity extends Activity {
     private void updateViewfinderLayoutParams() {
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
 
-        // displaySize is set by the OS: it's how big the display is.
+        // displaySize is set by the OS: subtract vertical margins so all 4 edges (incl. red border) fit on screen.
         Point displaySize = new Point();
         getWindowManager().getDefaultDisplay().getRealSize(displaySize);
-        Log.i(TAG, String.format("display resized, now %d x %d", displaySize.x, displaySize.y));
+        int verticalMarginPx = getResources().getDimensionPixelSize(R.dimen.activity_vertical_margin) * 2;
+        int availHeight = Math.max(100, displaySize.y - verticalMarginPx);
+        int availWidth = Math.max(100, (int) (displaySize.x * 0.72));
+        Log.i(TAG, String.format("display resized, avail %d x %d", availWidth, availHeight));
 
-        // Fit an image inside a rectangle maximizing the resulting area and centering (coordinates are
-        // rounded down).
+        // Fit an image inside the available rectangle maximizing area while keeping all 4 edges visible.
         params.width =
                 Math.min(
-                        displaySize.x,
-                        displaySize.y * viewfinderResolution.getWidth() / viewfinderResolution.getHeight());
+                        availWidth,
+                        availHeight * viewfinderResolution.getWidth() / viewfinderResolution.getHeight());
         params.height =
                 Math.min(
-                        displaySize.x * viewfinderResolution.getHeight() / viewfinderResolution.getWidth(),
-                        displaySize.y);
+                        availWidth * viewfinderResolution.getHeight() / viewfinderResolution.getWidth(),
+                        availHeight);
         params.gravity = Gravity.CENTER;
 
         surfaceView.setLayoutParams(params);
+        if (recordingBorderView != null) {
+            FrameLayout.LayoutParams borderParams =
+                    (FrameLayout.LayoutParams) recordingBorderView.getLayoutParams();
+            borderParams.width = params.width;
+            borderParams.height = params.height;
+            borderParams.gravity = Gravity.CENTER;
+            recordingBorderView.setLayoutParams(borderParams);
+        }
     }
 
     @Override
@@ -407,9 +499,8 @@ public class MainActivity extends Activity {
         surfaceView.setVisibility(View.VISIBLE);
 
         startCameraThread();
-
-
-
+        hudHandler.removeCallbacks(hudUpdateRunnable);
+        hudHandler.post(hudUpdateRunnable);
     }
 
     private void handleWebSocketMsg(@NotNull WsMessageContext wsMessageContext){
@@ -488,8 +579,8 @@ public class MainActivity extends Activity {
                     currentSensorSensitivity = Integer.parseInt(infoSubParts[1]);
                     runOnUiThread(
                             () -> {Toast.makeText(this,
-                                    "Setting camera parameters to " + prettyExposureValue(currentSensorExposureTimeNs) +
-                                            ", " + currentSensorSensitivity,
+                                    "同步相机参数：快门 " + prettyExposureValue(currentSensorExposureTimeNs) +
+                                            "，ISO " + currentSensorSensitivity,
                                     Toast.LENGTH_SHORT).show();}
                     );
                     startPreview();
@@ -505,7 +596,7 @@ public class MainActivity extends Activity {
                 ((SoftwareSyncLeader) softwareSyncController.softwareSync)
                         .broadcastRpc(SoftwareSyncController.METHOD_START_FOCUS,"");
 
-                toggleFocusButton.setText("Stop Autofocus");
+                runOnUiThread(() -> toggleFocusButton.setText(R.string.action_stop_autofocus));
                 break;
 
             case "STOP_AUTOFOCUS":
@@ -516,7 +607,7 @@ public class MainActivity extends Activity {
                 ((SoftwareSyncLeader) softwareSyncController.softwareSync)
                         .broadcastRpc(SoftwareSyncController.METHOD_STOP_FOCUS,"");
 
-                toggleFocusButton.setText("Start Autofocus");
+                runOnUiThread(() -> toggleFocusButton.setText(R.string.action_start_autofocus));
                 break ;
         }
     }
@@ -524,6 +615,7 @@ public class MainActivity extends Activity {
     @Override
     public void onPause() {
         Log.d(TAG, "onPause");
+        hudHandler.removeCallbacks(hudUpdateRunnable);
         closeCamera();
         stopCameraThread();
         // Make the SurfaceView GONE so that on resume, surfaceCreated() is called,
@@ -584,6 +676,18 @@ public class MainActivity extends Activity {
 
     public void onTimestampNs(long timestampNs) {
         periodCalculator.onFrameTimestamp(timestampNs);
+        if (fpsWindowStartNs == 0L) {
+            fpsWindowStartNs = timestampNs;
+            fpsFrameCount = 0;
+        } else {
+            fpsFrameCount++;
+            long elapsedNs = timestampNs - fpsWindowStartNs;
+            if (elapsedNs >= 1_000_000_000L) {
+                currentFps = (fpsFrameCount * 1_000_000_000.0) / elapsedNs;
+                fpsWindowStartNs = timestampNs;
+                fpsFrameCount = 0;
+            }
+        }
     }
 
     /* Set up UI controls and listeners based on if device is currently a leader of client. */
@@ -603,7 +707,7 @@ public class MainActivity extends Activity {
                                     latestToast =
                                             Toast.makeText(
                                                     this,
-                                                    "Calculated period: " + periodNs,
+                                                    String.format(Locale.getDefault(), "已计算帧周期：%.2f ms", periodNs / 1e6),
                                                     Toast.LENGTH_LONG);
                                     latestToast.show();
                                     phaseAlignController.setPeriodNs(periodNs);
@@ -621,6 +725,7 @@ public class MainActivity extends Activity {
         if (isLeader) {
             // Leader, all controls visible and set.
             captureStillButton.setVisibility(View.VISIBLE);
+            fpsSelectButton.setVisibility(View.VISIBLE);
             phaseAlignButton.setVisibility(View.VISIBLE);
             toggleFocusButton.setVisibility(View.VISIBLE);
 
@@ -633,7 +738,10 @@ public class MainActivity extends Activity {
                         Log.i(TAG, "Record button clicked. isVideoRecording=" + isVideoRecording);
                         if (isVideoRecording) {
                             Log.i(TAG, "Stopping recording.");
-                            runOnUiThread(() -> {Toast.makeText(this, "Stopping video recording.", Toast.LENGTH_SHORT).show();});
+                            runOnUiThread(() -> {
+                                Toast.makeText(this, "正在停止录像...", Toast.LENGTH_SHORT).show();
+                                captureStillButton.setText(R.string.action_capture_still);
+                            });
                             stopVideo();
                             ((SoftwareSyncLeader) softwareSyncController.softwareSync)
                                     .broadcastRpc(
@@ -643,7 +751,10 @@ public class MainActivity extends Activity {
 
                         } else {
                             Log.i(TAG, "Starting recording " + this.sessionPrefixText);
-                            runOnUiThread(() -> {Toast.makeText(this, "Starting video recording.", Toast.LENGTH_SHORT).show();});
+                            runOnUiThread(() -> {
+                                Toast.makeText(this, "开始同步录像", Toast.LENGTH_SHORT).show();
+                                captureStillButton.setText(R.string.action_stop_capture);
+                            });
                             startVideo(false, this.sessionPrefixText);
                             ((SoftwareSyncLeader) softwareSyncController.softwareSync)
                                     .broadcastRpc(
@@ -687,16 +798,16 @@ public class MainActivity extends Activity {
 
             toggleFocusButton.setOnClickListener(
                     view -> {
-                           if (isAutofocusStarted) {
-                                stopAutofocus();
-                                toggleFocusButton.setText("Start Autofocus");
-                               ((SoftwareSyncLeader) softwareSyncController.softwareSync)
-                                       .broadcastRpc(SoftwareSyncController.METHOD_STOP_FOCUS,"");
-                            } else {
+                           if (isFocusLocked) {
                                 startAutofocus();
-                                toggleFocusButton.setText("Stop Autofocus");
+                                toggleFocusButton.setText(R.string.action_stop_autofocus);
                                ((SoftwareSyncLeader) softwareSyncController.softwareSync)
                                        .broadcastRpc(SoftwareSyncController.METHOD_START_FOCUS,"");
+                            } else {
+                                stopAutofocus();
+                                toggleFocusButton.setText(R.string.action_start_autofocus);
+                               ((SoftwareSyncLeader) softwareSyncController.softwareSync)
+                                       .broadcastRpc(SoftwareSyncController.METHOD_STOP_FOCUS,"");
                             }
 
                     });
@@ -708,7 +819,7 @@ public class MainActivity extends Activity {
                         public void onProgressChanged(SeekBar seekBar, int value, boolean fromUser) {
                             currentSensorExposureTimeNs = seekBarValueToExposureNs(value);
                             sensorExposureTextView.setText(
-                                    "Exposure: " + prettyExposureValue(currentSensorExposureTimeNs));
+                                    "快门速度：" + prettyExposureValue(currentSensorExposureTimeNs));
                             Log.i(
                                     TAG,
                                     "Exposure Seekbar "
@@ -738,7 +849,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void onProgressChanged(SeekBar seekBar, int value, boolean fromUser) {
                                 currentSensorSensitivity = seekBarValueToSensitivity(value);
-                            sensorSensitivityTextView.setText("Sensitivity: " + currentSensorSensitivity);
+                            sensorSensitivityTextView.setText("感光度 (ISO)：" + currentSensorSensitivity);
                             Log.i(
                                     TAG,
                                     "Sensitivity Seekbar "
@@ -762,12 +873,13 @@ public class MainActivity extends Activity {
                     });
         } else {
             // Client. Most controls are invisible.
-            captureStillButton.setVisibility(View.INVISIBLE);
-            phaseAlignButton.setVisibility(View.INVISIBLE);
+            captureStillButton.setVisibility(View.GONE);
+            fpsSelectButton.setVisibility(View.GONE);
+            phaseAlignButton.setVisibility(View.GONE);
             getPeriodButton.setVisibility(View.VISIBLE);
-            exposureSeekBar.setVisibility(View.INVISIBLE);
-            sensitivitySeekBar.setVisibility(View.INVISIBLE);
-            toggleFocusButton.setVisibility(View.INVISIBLE);
+            exposureSeekBar.setVisibility(View.GONE);
+            sensitivitySeekBar.setVisibility(View.GONE);
+            toggleFocusButton.setVisibility(View.GONE);
 
             captureStillButton.setOnClickListener(null);
             phaseAlignButton.setOnClickListener(null);
@@ -783,16 +895,321 @@ public class MainActivity extends Activity {
             softwareSyncController = null;
         }
         try {
-            softwareSyncController =
-                    new SoftwareSyncController(this, phaseAlignController, softwaresyncStatusTextView);
-            setLeaderClientControls(softwareSyncController.isLeader());
-        } catch (IllegalStateException e) {
-            // If wifi is disabled, start pick wifi activity.
-            Log.e(
-                    TAG,
-                    "Couldn't start SoftwareSync due to " + e + ", requesting user pick a wifi network.");
-            finish(); // Close current app, expect user to restart.
-            startActivity(new Intent(WifiManager.ACTION_PICK_WIFI_NETWORK));
+            if (currentPairMode == PairMode.FORCE_LEADER) {
+                softwareSyncController = new SoftwareSyncController(
+                        this, phaseAlignController, softwaresyncStatusTextView, true, null);
+            } else if (currentPairMode == PairMode.FORCE_CLIENT && manualLeaderAddress != null) {
+                softwareSyncController = new SoftwareSyncController(
+                        this, phaseAlignController, softwaresyncStatusTextView, false, manualLeaderAddress);
+            } else {
+                // AUTO mode: quickly scan same Wi-Fi LAN for an existing Leader (1.2s).
+                runOnUiThread(() -> softwaresyncStatusTextView.setText("同步状态：正在搜索同一 Wi-Fi 主机..."));
+                String localIp = NetworkHelpers.getIPAddress().getHostAddress();
+                LanDiscoveryHelper.DiscoveredLeader found =
+                        LanDiscoveryHelper.discoverLeader(localIp, 1200);
+                if (found != null) {
+                    softwareSyncController = new SoftwareSyncController(
+                            this, phaseAlignController, softwaresyncStatusTextView, false, found.address);
+                    runOnUiThread(() -> Toast.makeText(
+                            this, "已自动配对局域网主机：" + found.name, Toast.LENGTH_SHORT).show());
+                } else {
+                    // No other leader found on LAN -> become Leader and broadcast our IP.
+                    softwareSyncController = new SoftwareSyncController(
+                            this, phaseAlignController, softwaresyncStatusTextView, true, null);
+                }
+            }
+
+            final boolean isLeader = softwareSyncController.isLeader();
+            if (isLeader) {
+                ensureRemoteWsServerStarted();
+            }
+            runOnUiThread(() -> setLeaderClientControls(isLeader));
+        } catch (Exception e) {
+            Log.e(TAG, "Couldn't start SoftwareSync: " + e, e);
+            runOnUiThread(() -> {
+                softwaresyncStatusTextView.setText("同步状态：初始化失败，请点局域网配对重试");
+                setLeaderClientControls(true);
+            });
+        }
+    }
+
+    private void reconnectSoftwareSyncAsync() {
+        if (cameraHandler == null) {
+            return;
+        }
+        cameraHandler.post(() -> {
+            startSoftwareSync();
+            if (cameraController != null && softwareSyncController != null) {
+                cameraController.close();
+                initCameraController();
+                if (captureSession != null && cameraDevice != null) {
+                    cameraController.configure(cameraDevice);
+                    startPreview();
+                }
+            }
+        });
+    }
+
+    private void showLanPairingDialog() {
+        String localIp = (softwareSyncController != null)
+                ? softwareSyncController.getLocalIpString() : "未连接";
+        String roleStr = (softwareSyncController != null && softwareSyncController.isLeader())
+                ? "当前角色：主机" : "当前角色：从机";
+
+        String[] options = new String[] {
+                "作为主机（等待同 Wi-Fi 从机自动连入）",
+                "作为从机（自动搜索同 Wi-Fi 主机）",
+                "手动输入主机 IP 连接"
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("局域网配对 (" + roleStr + " | 本机IP: " + localIp + ")")
+                .setItems(options, (dialog, which) -> {
+                    if (which == 0) {
+                        currentPairMode = PairMode.FORCE_LEADER;
+                        manualLeaderAddress = null;
+                        Toast.makeText(this, "正在切换为主机模式...", Toast.LENGTH_SHORT).show();
+                        reconnectSoftwareSyncAsync();
+                    } else if (which == 1) {
+                        currentPairMode = PairMode.AUTO;
+                        manualLeaderAddress = null;
+                        Toast.makeText(this, "正在同一 Wi-Fi 搜索主机...", Toast.LENGTH_SHORT).show();
+                        reconnectSoftwareSyncAsync();
+                    } else if (which == 2) {
+                        showManualIpDialog();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showManualIpDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("例如 192.168.1.100");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        new AlertDialog.Builder(this)
+                .setTitle("输入主机 IP 地址")
+                .setView(input)
+                .setPositiveButton("连接", (dialog, which) -> {
+                    final String ipText = input.getText().toString().trim();
+                    if (ipText.isEmpty()) {
+                        return;
+                    }
+                    cameraHandler.post(() -> {
+                        try {
+                            manualLeaderAddress = InetAddress.getByName(ipText);
+                            currentPairMode = PairMode.FORCE_CLIENT;
+                            runOnUiThread(() -> Toast.makeText(
+                                    this, "正在连接主机 " + ipText + "...", Toast.LENGTH_SHORT).show());
+                            reconnectSoftwareSyncAsync();
+                        } catch (Exception e) {
+                            runOnUiThread(() -> Toast.makeText(
+                                    this, "IP 地址格式无效：" + ipText, Toast.LENGTH_SHORT).show());
+                        }
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private String getCurrentWifiName() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null && wm.isWifiEnabled()) {
+                WifiInfo info = wm.getConnectionInfo();
+                if (info != null) {
+                    String ssid = info.getSSID();
+                    if (ssid != null) {
+                        ssid = ssid.replace("\"", "");
+                        if (!ssid.isEmpty() && !"<unknown ssid>".equalsIgnoreCase(ssid)) {
+                            return ssid;
+                        }
+                    }
+                    int ipInt = info.getIpAddress();
+                    if (ipInt != 0) {
+                        return String.format(Locale.getDefault(), "%d.%d.%d.%d",
+                                (ipInt & 0xff), (ipInt >> 8 & 0xff),
+                                (ipInt >> 16 & 0xff), (ipInt >> 24 & 0xff));
+                    }
+                }
+            }
+            if (softwareSyncController != null) {
+                String ip = softwareSyncController.getLocalIpString();
+                if (!"未连接".equals(ip)) {
+                    return "热点 (" + ip + ")";
+                }
+            }
+        } catch (Exception e) {
+            Log.v(TAG, "Failed to query Wi-Fi name", e);
+        }
+        return "未连接";
+    }
+
+    private void updateViewfinderHud() {
+        if (viewfinderHudTextView == null) {
+            return;
+        }
+        String wifiName = getCurrentWifiName();
+        String latency = (softwareSyncController != null)
+                ? softwareSyncController.getLatencyDisplayText() : "--";
+        String fpsText = (currentFps > 0.1)
+                ? String.format(Locale.getDefault(), "%.1f fps", currentFps) : "-- fps";
+        viewfinderHudTextView.setText(
+                "机位：" + cameraPositionName + "\nWi-Fi：" + wifiName + "\n延迟：" + latency + "\n帧率：" + fpsText);
+    }
+
+    private void showCameraNameDialog() {
+        final String[] presets = new String[] {"正面", "左侧面", "右侧面", "自定义名称..."};
+        new AlertDialog.Builder(this)
+                .setTitle("设置当前机位名称（当前：" + cameraPositionName + "）")
+                .setItems(presets, (dialog, which) -> {
+                    if (which < 3) {
+                        saveCameraPositionName(presets[which]);
+                    } else {
+                        final EditText input = new EditText(this);
+                        input.setText(cameraPositionName);
+                        input.setHint("例如：正面 / 左侧面 / 右侧面");
+                        new AlertDialog.Builder(this)
+                                .setTitle("输入自定义机位名称")
+                                .setView(input)
+                                .setPositiveButton("保存", (d, w) -> {
+                                    String name = input.getText().toString().trim();
+                                    if (!name.isEmpty()) {
+                                        saveCameraPositionName(name);
+                                    }
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void saveCameraPositionName(String name) {
+        // Strip characters unsafe for filenames.
+        cameraPositionName = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(KEY_CAMERA_NAME, cameraPositionName).apply();
+        if (cameraNameButton != null) {
+            cameraNameButton.setText("机位名称：" + cameraPositionName);
+        }
+        updateViewfinderHud();
+        Toast.makeText(this, "机位名称已设为：" + cameraPositionName, Toast.LENGTH_SHORT).show();
+    }
+
+    private void scanFileToGallery(String filePath) {
+        if (filePath == null || filePath.isEmpty()) {
+            return;
+        }
+        MediaScannerConnection.scanFile(
+                getApplicationContext(),
+                new String[] {filePath},
+                new String[] {"video/mp4"},
+                (path, uri) -> Log.i(TAG, "Scanned to gallery: " + path + " -> " + uri));
+    }
+
+    private void promptSyncAfterRecording(String videoPath) {
+        if (videoPath == null) {
+            return;
+        }
+        final String fileName = new File(videoPath).getName();
+        runOnUiThread(() -> {
+            if (softwareSyncController == null || softwareSyncController.softwareSync == null) {
+                Toast.makeText(this, "已保存到相册：" + fileName, Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (!softwareSyncController.isLeader()) {
+                // Client: do not show dialog; all sync actions are controlled from Leader.
+                Toast.makeText(this, "已保存到相册：" + fileName, Toast.LENGTH_SHORT).show();
+            } else if (softwareSyncController.softwareSync instanceof SoftwareSyncLeader) {
+                int clientCount = ((SoftwareSyncLeader) softwareSyncController.softwareSync).getClients().size();
+                if (clientCount > 0) {
+                    // Leader with connected clients: ask if user wants to pull clients' videos to Leader.
+                    new AlertDialog.Builder(this)
+                            .setTitle("录像已保存")
+                            .setMessage("本机文件：" + fileName + "\n已加入相册，是否将从机刚录制的视频同步到本机（主机）？")
+                            .setPositiveButton("同步从机视频到主机", (d, w) -> {
+                                Toast.makeText(this, "正在通知从机回传视频...", Toast.LENGTH_SHORT).show();
+                                ((SoftwareSyncLeader) softwareSyncController.softwareSync)
+                                        .broadcastRpc(SoftwareSyncController.METHOD_SYNC_LAST_VIDEO_TO_LEADER, "");
+                            })
+                            .setNegativeButton("暂不同步", null)
+                            .show();
+                } else {
+                    Toast.makeText(this, "已保存到相册：" + fileName, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    public void uploadLastVideoToLeader() {
+        if (softwareSyncController == null || softwareSyncController.softwareSync == null) {
+            Toast.makeText(this, "未连接到主机，无法同步", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (softwareSyncController.isLeader()) {
+            return;
+        }
+        final InetAddress leaderAddr = softwareSyncController.softwareSync.getLeaderAddress();
+        if (leaderAddr == null || leaderAddr.isLoopbackAddress()) {
+            Toast.makeText(this, "主机地址无效，无法同步", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String videoPath = lastVideoPath;
+        final String csvPath = lastCsvPath;
+        if (videoPath == null || !new File(videoPath).exists()) {
+            Toast.makeText(this, "未找到刚录制的视频文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String leaderIp = leaderAddr.getHostAddress();
+        runOnUiThread(() -> Toast.makeText(this, "正在同步视频到主机 (" + leaderIp + ")...", Toast.LENGTH_SHORT).show());
+
+        new Thread(() -> {
+            try {
+                File videoFile = new File(videoPath);
+                postFileToLeader(leaderIp, videoFile, "video");
+                if (csvPath != null) {
+                    File csvFile = new File(csvPath);
+                    if (csvFile.exists()) {
+                        postFileToLeader(leaderIp, csvFile, "csv");
+                    }
+                }
+                runOnUiThread(() -> Toast.makeText(
+                        this, "同步成功：" + videoFile.getName() + " 已发送到主机", Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to sync video to leader", e);
+                runOnUiThread(() -> Toast.makeText(
+                        this, "同步到主机失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
+    private void postFileToLeader(String leaderIp, File file, String fileType) throws IOException {
+        URL url = new URL("http://" + leaderIp + ":7867/sync_video");
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setDoOutput(true);
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(60000);
+        conn.setFixedLengthStreamingMode(file.length());
+        conn.setRequestProperty("Content-Type", "application/octet-stream");
+        conn.setRequestProperty("X-File-Name", URLEncoder.encode(file.getName(), "UTF-8"));
+        conn.setRequestProperty("X-File-Type", fileType);
+
+        try (FileInputStream fis = new FileInputStream(file);
+             OutputStream os = conn.getOutputStream()) {
+            byte[] buf = new byte[16384];
+            int len;
+            while ((len = fis.read(buf)) != -1) {
+                os.write(buf, 0, len);
+            }
+            os.flush();
+        }
+        int code = conn.getResponseCode();
+        conn.disconnect();
+        if (code < 200 || code >= 300) {
+            throw new IOException("HTTP " + code);
         }
     }
 
@@ -945,7 +1362,7 @@ public class MainActivity extends Activity {
                     latestToast =
                             Toast.makeText(
                                     this,
-                                    String.format("Capturing in %.2f seconds", timeTillSec),
+                                    String.format(Locale.getDefault(), "将在 %.2f 秒后拍摄", timeTillSec),
                                     Toast.LENGTH_SHORT);
                     latestToast.show();
                 });
@@ -957,7 +1374,7 @@ public class MainActivity extends Activity {
                     if (latestToast != null) {
                         latestToast.cancel();
                     }
-                    latestToast = Toast.makeText(this, "Capturing " + name + "...", Toast.LENGTH_SHORT);
+                    latestToast = Toast.makeText(this, "正在拍摄 " + name + "...", Toast.LENGTH_SHORT);
                     latestToast.show();
                 });
     }
@@ -969,9 +1386,9 @@ public class MainActivity extends Activity {
                     if (latestToast != null) {
                         latestToast.cancel();
                     }
-                    latestToast = Toast.makeText(this, "Captured " + name, Toast.LENGTH_LONG);
+                    latestToast = Toast.makeText(this, "已完成拍摄：" + name, Toast.LENGTH_LONG);
                     latestToast.show();
-                    statusTextView.setText(String.format("%d captures", numCaptures));
+                    statusTextView.setText(String.format(Locale.getDefault(), "已拍摄 %d 次", numCaptures));
                 });
     }
 
@@ -989,18 +1406,22 @@ public class MainActivity extends Activity {
     }
 
     public void injectFrame(long desiredExposureTimeNs) {
+        if (captureSession == null || cameraController == null || cameraController.getRequestFactory() == null) {
+            Log.w(TAG, "Skipping injectFrame: captureSession or cameraController not ready.");
+            return;
+        }
         try {
             CaptureRequest.Builder builder =
                     cameraController
                             .getRequestFactory()
                             .makeFrameInjectionRequest(
-                                    desiredExposureTimeNs, cameraController.getOutputSurfaces());
+                                    desiredExposureTimeNs, viewfinderSurface, cameraController.getOutputSurfaces());
 
-            Toast.makeText(this, "Align Phase Started", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "正在执行相位对齐...", Toast.LENGTH_SHORT).show();
             captureSession.capture(
                     builder.build(), cameraController.getSynchronizerCaptureCallback(), cameraHandler);
-        } catch (CameraAccessException e) {
-            throw new IllegalStateException("Camera capture failure during frame injection.", e);
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w(TAG, "Camera capture failure during frame injection.", e);
         }
     }
 
@@ -1020,8 +1441,23 @@ public class MainActivity extends Activity {
         sensorExposureTextView = findViewById(R.id.sensor_exposure);
         sensorSensitivityTextView = findViewById(R.id.sensor_sensitivity);
         phaseTextView = findViewById(R.id.phase);
+        viewfinderHudTextView = findViewById(R.id.viewfinder_hud_text);
+        recordingBorderView = findViewById(R.id.recording_border_view);
+        recordingRecBadge = findViewById(R.id.recording_rec_badge);
+
+        // Load saved camera position name.
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        cameraPositionName = prefs.getString(KEY_CAMERA_NAME, "未命名机位");
 
         // Controls.
+        lanPairButton = findViewById(R.id.lan_pair_button);
+        lanPairButton.setOnClickListener(v -> showLanPairingDialog());
+        cameraNameButton = findViewById(R.id.camera_name_button);
+        cameraNameButton.setOnClickListener(v -> showCameraNameDialog());
+        cameraNameButton.setText("机位名称：" + cameraPositionName);
+        fpsSelectButton = findViewById(R.id.fps_select_button);
+        fpsSelectButton.setOnClickListener(v -> showFpsSelectDialog());
+        fpsSelectButton.setText("帧率设置：" + currentTargetFps + " fps");
         captureStillButton = findViewById(R.id.capture_still_button);
         phaseAlignButton = findViewById(R.id.phase_align_button);
         toggleFocusButton = findViewById(R.id.make_focus_button);
@@ -1030,8 +1466,8 @@ public class MainActivity extends Activity {
 
         exposureSeekBar = findViewById(R.id.exposure_seekbar);
         sensitivitySeekBar = findViewById(R.id.sensitivity_seekbar);
-        sensorExposureTextView.setText("Exposure: " + prettyExposureValue(currentSensorExposureTimeNs));
-        sensorSensitivityTextView.setText("Sensitivity: " + currentSensorSensitivity);
+        sensorExposureTextView.setText("快门速度：" + prettyExposureValue(currentSensorExposureTimeNs));
+        sensorSensitivityTextView.setText("感光度 (ISO)：" + currentSensorSensitivity);
     }
 
     private void scheduleBroadcast2a() {
@@ -1051,8 +1487,8 @@ public class MainActivity extends Activity {
     void set2aAndUpdatePreview(long sensorExposureTimeNs, int sensorSensitivity) {
         currentSensorExposureTimeNs = sensorExposureTimeNs;
         currentSensorSensitivity = sensorSensitivity;
-        sensorExposureTextView.setText("Exposure: " + prettyExposureValue(currentSensorExposureTimeNs));
-        sensorSensitivityTextView.setText("Sensitivity: " + currentSensorSensitivity);
+        sensorExposureTextView.setText("快门速度：" + prettyExposureValue(currentSensorExposureTimeNs));
+        sensorSensitivityTextView.setText("感光度 (ISO)：" + currentSensorSensitivity);
         Log.i(
                 TAG,
                 String.format(
@@ -1065,7 +1501,7 @@ public class MainActivity extends Activity {
 
     void updatePhaseTextView(long phaseErrorNs) {
         phaseTextView.setText(
-                String.format("Phase Error: %.2f ms", TimeUtils.nanosToMillis((double) phaseErrorNs)));
+                String.format(Locale.getDefault(), "相位误差：%.2f ms", TimeUtils.nanosToMillis((double) phaseErrorNs)));
     }
 
     private long seekBarValueToExposureNs(int value) {
@@ -1126,6 +1562,10 @@ public class MainActivity extends Activity {
 
         // MROB. Added MediaRecorder surface
         try {
+            if (surface != null) {
+                surface.release();
+                surface = null;
+            }
             createRecorderSurface();
             outputSurfaces.add(surface);
         } catch (IOException e) {
@@ -1143,7 +1583,7 @@ public class MainActivity extends Activity {
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession cameraCaptureSession) {
-                            Log.d(TAG, "camera capture configured.");
+                            Log.d(TAG, "camera capture configured for " + currentTargetFps + " fps.");
                             captureSession = cameraCaptureSession;
                             cameraController.configure(cameraDevice); // pass in device.
                             startPreview();
@@ -1154,7 +1594,25 @@ public class MainActivity extends Activity {
                             Log.d(TAG, "camera capture configure failed.");
                         }
                     };
-            cameraDevice.createCaptureSession(outputSurfaces, sessionCallback, cameraHandler);
+            List<OutputConfiguration> outputConfigs = new ArrayList<>();
+            for (Surface s : outputSurfaces) {
+                outputConfigs.add(new OutputConfiguration(s));
+            }
+            SessionConfiguration sessionConfig = new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputConfigs,
+                    command -> cameraHandler.post(command),
+                    sessionCallback);
+            CaptureRequest.Builder sessionParamBuilder =
+                    cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+            sessionParamBuilder.set(
+                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                    new Range<>(currentTargetFps, currentTargetFps));
+            sessionParamBuilder.set(
+                    CaptureRequest.SENSOR_FRAME_DURATION,
+                    1_000_000_000L / Math.max(1, currentTargetFps));
+            sessionConfig.setSessionParameters(sessionParamBuilder.build());
+            cameraDevice.createCaptureSession(sessionConfig);
         } catch (CameraAccessException e) {
             Log.e(TAG, "Unable to reconfigure capture request", e);
         }
@@ -1186,8 +1644,68 @@ public class MainActivity extends Activity {
         return new Rect(left, top, right, bottom);
     }
 
+    private void showFpsSelectDialog() {
+        final int[] fpsOptions = new int[] {24, 30, 60};
+        final String[] labels = new String[] {"24 fps", "30 fps（推荐）", "60 fps（高帧率防拖影）"};
+        new AlertDialog.Builder(this)
+                .setTitle("选择录制帧率（同步至所有机位）")
+                .setItems(labels, (dialog, which) -> applyTargetFps(fpsOptions[which], true))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    public void applyTargetFps(int fps, boolean broadcastToClients) {
+        // Ignore self-echo from SoftwareSyncLeader.broadcastRpc calling onRpc locally.
+        if (!broadcastToClients && currentTargetFps == fps) {
+            return;
+        }
+        currentTargetFps = fps;
+        fpsWindowStartNs = 0L;
+        fpsFrameCount = 0;
+        if (fpsSelectButton != null) {
+            fpsSelectButton.setText("帧率设置：" + currentTargetFps + " fps");
+        }
+        // If current exposure is slower than the new frame duration, clamp it for UI consistency.
+        long maxExposureNs = 1_000_000_000L / Math.max(1, fps);
+        if (currentSensorExposureTimeNs > maxExposureNs) {
+            currentSensorExposureTimeNs = maxExposureNs;
+            if (sensorExposureTextView != null) {
+                sensorExposureTextView.setText("快门速度：" + prettyExposureValue(currentSensorExposureTimeNs));
+            }
+        }
+        Toast.makeText(this, "正在切换帧率至：" + currentTargetFps + " fps...", Toast.LENGTH_SHORT).show();
+        if (phaseAlignController != null) {
+            phaseAlignController.setPeriodNs(1_000_000_000L / Math.max(1, fps));
+        }
+        if (cameraDevice != null && !isVideoRecording && cameraHandler != null) {
+            cameraHandler.post(() -> {
+                if (captureSession != null) {
+                    try {
+                        captureSession.stopRepeating();
+                        captureSession.close();
+                    } catch (Exception e) {
+                        Log.w(TAG, "Error closing captureSession for FPS switch", e);
+                    }
+                    captureSession = null;
+                }
+                configureCaptureSession();
+            });
+        }
+        if (broadcastToClients
+                && softwareSyncController != null
+                && softwareSyncController.isLeader()
+                && softwareSyncController.softwareSync instanceof SoftwareSyncLeader) {
+            ((SoftwareSyncLeader) softwareSyncController.softwareSync)
+                    .broadcastRpc(SoftwareSyncController.METHOD_SET_FPS, String.valueOf(fps));
+        }
+    }
+
     private void startPreview(boolean wantAutoExp) {
         Log.d(TAG, "Starting preview.");
+        if (captureSession == null || cameraController == null || cameraController.getRequestFactory() == null) {
+            Log.w(TAG, "Cannot start preview: session or controller not ready.");
+            return;
+        }
 
         try {
             CaptureRequest.Builder previewRequestBuilder =
@@ -1197,17 +1715,18 @@ public class MainActivity extends Activity {
                                     viewfinderSurface,
                                     cameraController.getOutputSurfaces(),
                                     currentSensorExposureTimeNs,
-                                    currentSensorSensitivity, wantAutoExp, false);
-//           previewRequestBuilder.set(CONTROL_AF_MODE, CONTROL_AF_MODE_OFF);
-            previewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, getCurrentFocusDistance());
+                                    currentSensorSensitivity, wantAutoExp, isFocusLocked, currentTargetFps);
+            if (isFocusLocked) {
+                previewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, getCurrentFocusDistance());
+            }
             captureSession.stopRepeating();
             captureSession.setRepeatingRequest(
                     previewRequestBuilder.build(),
                     cameraController.getSynchronizerCaptureCallback(),
                     cameraHandler);
 
-        } catch (CameraAccessException e) {
-            Log.w(TAG, "Unable to create preview.");
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w(TAG, "Unable to create preview.", e);
         }
     }
 
@@ -1237,9 +1756,9 @@ public class MainActivity extends Activity {
 
         lastTimeStamp = new SimpleDateFormat("yyyyMMdd_HHmmss",
                 Locale.getDefault()).format(new Date());
-        String mediaFile;
-
-        mediaFile = dir.toString() + File.separator + prefixText +"_"+ lastTimeStamp + ".mp4";
+        String basePrefix = (prefixText != null && !prefixText.isEmpty())
+                ? (prefixText + "_" + cameraPositionName) : cameraPositionName;
+        String mediaFile = dir.toString() + File.separator + basePrefix + "_" + lastTimeStamp + ".mp4";
         return mediaFile;
     }
 
@@ -1271,7 +1790,7 @@ public class MainActivity extends Activity {
         CamcorderProfile profile = CamcorderProfile.get(REC_QUALITY);
         recorder.setVideoSize(profile.videoFrameWidth, profile.videoFrameHeight);
         recorder.setVideoEncodingBitRate(REC_BITRATE);
-        recorder.setVideoFrameRate(REC_FPS);
+        recorder.setVideoFrameRate(currentTargetFps);
         Log.d(TAG, profile.videoBitRate + " Bitrate");
 
         recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
@@ -1315,7 +1834,10 @@ public class MainActivity extends Activity {
 
     public void startAutofocus(){
         try {
-            isAutofocusStarted = true;
+            isFocusLocked = false;
+            if (captureSession == null || cameraController == null || cameraController.getRequestFactory() == null) {
+                return;
+            }
             CaptureRequest.Builder previewRequestBuilder =
                     cameraController
                             .getRequestFactory()
@@ -1323,15 +1845,9 @@ public class MainActivity extends Activity {
                                     viewfinderSurface,
                                     cameraController.getOutputSurfaces(),
                                     currentSensorExposureTimeNs,
-                                    currentSensorSensitivity, false, false);
-            Rect focusAreaRect = calculateFocusRect();
+                                    currentSensorSensitivity, false, false, currentTargetFps);
 
-            // Set the focus area and focus mode
-            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{new MeteringRectangle(focusAreaRect, 1000)});
-            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-
-            // Trigger a single autofocus operation
-            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
 
             captureSession.stopRepeating();
             captureSession.setRepeatingRequest(
@@ -1339,17 +1855,19 @@ public class MainActivity extends Activity {
                     cameraController.getSynchronizerCaptureCallback(),
                     cameraHandler);
             runOnUiThread(
-                    () -> {Toast.makeText(this, "Auto focus started", Toast.LENGTH_SHORT).show();}
-            ) ;
+                    () -> Toast.makeText(this, "已恢复自动对焦", Toast.LENGTH_SHORT).show()
+            );
 
-
-        } catch (CameraAccessException e) {
-            Log.w(TAG, "Unable to create preview. in make focus");
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w(TAG, "Unable to resume autofocus", e);
         }
     }
     public void stopAutofocus(){
         try {
-            isAutofocusStarted = false;
+            isFocusLocked = true;
+            if (captureSession == null || cameraController == null || cameraController.getRequestFactory() == null) {
+                return;
+            }
             CaptureRequest.Builder previewRequestBuilder =
                     cameraController
                             .getRequestFactory()
@@ -1357,13 +1875,11 @@ public class MainActivity extends Activity {
                                     viewfinderSurface,
                                     cameraController.getOutputSurfaces(),
                                     currentSensorExposureTimeNs,
-                                    currentSensorSensitivity, false, false);
+                                    currentSensorSensitivity, false, true, currentTargetFps);
 
             previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_CANCEL);
-//            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_IDLE);
             previewRequestBuilder.set(CONTROL_AF_MODE, CONTROL_AF_MODE_OFF);
             previewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, currentFocusDistance);
-
 
             captureSession.stopRepeating();
             captureSession.setRepeatingRequest(
@@ -1372,12 +1888,11 @@ public class MainActivity extends Activity {
                     cameraHandler);
 
             runOnUiThread(
-                    () -> {Toast.makeText(this, "Auto focus stopped with focal distance " + String.format("%.3f", currentFocusDistance), Toast.LENGTH_SHORT).show();
-                    });
+                    () -> Toast.makeText(this, "已锁定焦距（" + String.format(Locale.getDefault(), "%.3f", currentFocusDistance) + "）", Toast.LENGTH_SHORT).show()
+            );
 
-
-        } catch (CameraAccessException e) {
-            Log.w(TAG, "Unable to create preview. in make focus");
+        } catch (CameraAccessException | IllegalStateException e) {
+            Log.w(TAG, "Unable to lock focus", e);
         }
     }
 
@@ -1441,11 +1956,22 @@ public class MainActivity extends Activity {
         Log.d(TAG, "Starting video.");
 
         isVideoRecording = true;
+        runOnUiThread(() -> {
+            if (recordingBorderView != null) {
+                recordingBorderView.setVisibility(View.VISIBLE);
+            }
+            if (recordingRecBadge != null) {
+                recordingRecBadge.setVisibility(View.VISIBLE);
+            }
+        });
         try {
 
             Log.d(TAG, "Starting video after toast.");
             mediaRecorder = setUpMediaRecorder(surface, prefixText);
-            String filename = prefixText+"_"+lastTimeStamp + ".csv";
+            String basePrefix = (prefixText != null && !prefixText.isEmpty())
+                    ? (prefixText + "_" + cameraPositionName) : cameraPositionName;
+            String filename = basePrefix + "_" + lastTimeStamp + ".csv";
+            lastCsvPath = new File(new File(Environment.getExternalStorageDirectory(), REC_SUBDIR_NAME), filename).getAbsolutePath();
             // Creates frame timestamps logger
             try {
                 mLogger = new CSVLogger(REC_SUBDIR_NAME, filename, this);
@@ -1463,11 +1989,13 @@ public class MainActivity extends Activity {
                                     cameraController.getOutputSurfaces(),
                                     currentSensorExposureTimeNs,
                                     currentSensorSensitivity,
-                                    wantAutoExp, false);
+                                    wantAutoExp, isFocusLocked, currentTargetFps);
 
 
             captureSession.stopRepeating();
-            previewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, getCurrentFocusDistance());
+            if (isFocusLocked) {
+                previewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, getCurrentFocusDistance());
+            }
             mediaRecorder.start();
             lastVideoSeqId = captureSession.setRepeatingRequest(
                     previewRequestBuilder.build(),
@@ -1483,9 +2011,25 @@ public class MainActivity extends Activity {
     public void stopVideo() {
         // Switch to preview again
         isVideoRecording = false;
-        mediaRecorder.stop();
-        mLogger.close();
-        mLogger = null;
+        runOnUiThread(() -> {
+            if (recordingBorderView != null) {
+                recordingBorderView.setVisibility(View.GONE);
+            }
+            if (recordingRecBadge != null) {
+                recordingRecBadge.setVisibility(View.GONE);
+            }
+        });
+        try {
+            mediaRecorder.stop();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "mediaRecorder.stop() error", e);
+        }
+        if (mLogger != null) {
+            mLogger.close();
+            mLogger = null;
+        }
+        scanFileToGallery(lastVideoPath);
+        promptSyncAfterRecording(lastVideoPath);
     }
 
     private void stopPreview() {
@@ -1557,6 +2101,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (remoteWsServer != null) {
+            try {
+                remoteWsServer.stop();
+            } catch (Exception ignored) {
+            }
+            remoteWsServer = null;
+        }
         super.onDestroy();
     }
 }

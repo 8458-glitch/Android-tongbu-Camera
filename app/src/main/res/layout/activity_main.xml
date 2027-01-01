@@ -9,6 +9,7 @@
     tools:context=".MainActivity">
 
     <FrameLayout
+        android:id="@+id/viewfinder_container"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginEnd="@dimen/activity_horizontal_margin">
@@ -18,33 +19,58 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"/>
 
+        <View
+            android:id="@+id/recording_border_view"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/recording_border"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/recording_rec_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:layout_margin="10dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp"
+            android:background="#CCDD1111"
+            android:textColor="#FFFFFFFF"
+            android:textStyle="bold"
+            android:textSize="12sp"
+            android:text="● REC"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/viewfinder_hud_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="8dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="#99000000"
+            android:textColor="#FFFFFFFF"
+            android:textSize="11sp"
+            android:text="Wi-Fi：--\n延迟：--\n帧率：-- fps" />
+
     </FrameLayout>
 
-    <LinearLayout
+    <ScrollView
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:orientation="vertical">
-
-        <LinearLayout
-            android:id="@+id/status_area"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/status_text"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/status_text_uninitialized"
-                android:textSize="10sp" />
-
-        </LinearLayout>
+        android:fillViewport="true">
 
         <LinearLayout
             android:id="@+id/control_area"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical">
+            android:orientation="vertical"
+            android:paddingBottom="16dp">
 
             <Button
                 android:id="@+id/capture_still_button"
@@ -56,34 +82,23 @@
                 android:id="@+id/softwaresync_text"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="SoftwareSync"
-                android:textSize="8sp" />
-
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="4dp"
+                android:text="@string/status_text_softwaresync"
+                android:textSize="12sp" />
 
             <Button
-                android:id="@+id/get_period_button"
+                android:id="@+id/fps_select_button"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Calculate period"/>
-            <Button
-                android:id="@+id/phase_align_button"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/action_phase_align"/>
-
-            <TextView
-                android:id="@+id/phase"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/status_text_phase"
-                android:textSize="10sp" />
+                android:text="@string/action_fps_setting"/>
 
             <TextView
                 android:id="@+id/sensor_exposure"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/status_text_exposure"
-                android:textSize="10sp" />
+                android:textSize="12sp" />
 
             <SeekBar
                 android:id="@+id/exposure_seekbar"
@@ -97,7 +112,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/status_text_sensitivity"
-                android:textSize="10sp" />
+                android:textSize="12sp" />
 
             <SeekBar
                 android:id="@+id/sensitivity_seekbar"
@@ -105,14 +120,62 @@
                 android:layout_height="wrap_content"
                 android:max="20"
                 android:progress="3" />
+
             <Button
                 android:id="@+id/make_focus_button"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Start Autofocus"/>
+                android:text="@string/action_stop_autofocus"/>
+
+            <Button
+                android:id="@+id/lan_pair_button"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_lan_pair"/>
+
+            <Button
+                android:id="@+id/camera_name_button"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_camera_name"/>
+
+            <Button
+                android:id="@+id/get_period_button"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_get_period"/>
+
+            <Button
+                android:id="@+id/phase_align_button"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_phase_align"/>
+
+            <TextView
+                android:id="@+id/phase"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/status_text_phase"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/status_area"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/status_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/status_text_uninitialized"
+                    android:textSize="11sp" />
+
+            </LinearLayout>
 
         </LinearLayout>
 
-    </LinearLayout>
+    </ScrollView>
 
 </LinearLayout>

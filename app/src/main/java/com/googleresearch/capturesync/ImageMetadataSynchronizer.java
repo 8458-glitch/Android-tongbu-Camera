@@ -430,8 +430,11 @@ public class ImageMetadataSynchronizer {
       throw new IllegalArgumentException("CaptureResult is missing a CaptureRequestTag.");
     }
 
-    // It has no targets, doesn't affect the queue.
+    // Video-only mode without ImageReader targets: deliver TotalCaptureResult immediately.
     if (crt.targets.isEmpty()) {
+      Output output = new Output(0, this);
+      output.result = result;
+      postCallbackWithSynchronizedOutputLocked(output);
       return;
     }
 

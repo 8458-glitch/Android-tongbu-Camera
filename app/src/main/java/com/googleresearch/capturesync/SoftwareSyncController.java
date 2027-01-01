@@ -24,6 +24,7 @@ import android.util.Log;
 import android.widget.TextView;
 
 import com.googleresearch.capturesync.softwaresync.ClientInfo;
+import com.googleresearch.capturesync.softwaresync.LanDiscoveryHelper;
 import com.googleresearch.capturesync.softwaresync.NetworkHelpers;
 import com.googleresearch.capturesync.softwaresync.RpcCallback;
 import com.googleresearch.capturesync.softwaresync.SoftwareSyncBase;
@@ -51,6 +52,8 @@ public class SoftwareSyncController implements Closeable {
     private final TextView statusView;
     private final PhaseAlignController phaseAlignController;
     private boolean isLeader;
+    private InetAddress localIpAddress;
+    private final LanDiscoveryHelper lanDiscoveryHelper = new LanDiscoveryHelper();
     SoftwareSyncBase softwareSync;
 
     /* Tell devices to save the frame at the requested trigger time. */
@@ -67,6 +70,8 @@ public class SoftwareSyncController implements Closeable {
     public static final int METHOD_PREFIX_LIST = 200_007;
     public static final int METHOD_STOP_FOCUS = 200_009;
     public static final int METHOD_START_FOCUS = 200_010;
+    public static final int METHOD_SET_FPS = 200_011;
+    public static final int METHOD_SYNC_LAST_VIDEO_TO_LEADER = 200_012;
 
 
 
@@ -79,15 +84,24 @@ public class SoftwareSyncController implements Closeable {
      */
     public SoftwareSyncController(
             MainActivity context, PhaseAlignController phaseAlignController, TextView statusView) {
+        this(context, phaseAlignController, statusView, null, null);
+    }
+
+    public SoftwareSyncController(
+            MainActivity context,
+            PhaseAlignController phaseAlignController,
+            TextView statusView,
+            Boolean forceLeader,
+            InetAddress explicitLeaderAddress) {
         this.context = context;
         this.phaseAlignController = phaseAlignController;
         this.statusView = statusView;
 
-        setupSoftwareSync();
+        setupSoftwareSync(forceLeader, explicitLeaderAddress);
     }
 
     @SuppressWarnings("StringSplitter")
-    private void setupSoftwareSync() {
+    private void setupSoftwareSync(Boolean forceLeader, InetAddress explicitLeaderAddress) {
         Log.w(TAG, "setup SoftwareSync");
         if (softwareSync != null) {
             return;
@@ -105,20 +119,24 @@ public class SoftwareSyncController implements Closeable {
         try {
             NetworkHelpers networkHelper = new NetworkHelpers(wifiManager);
             localAddress = NetworkHelpers.getIPAddress();
-            // TODO: hotspot patch
-            leaderAddress = networkHelper.getHotspotServerAddress();
+            this.localIpAddress = localAddress;
 
-            // Note: This is a brittle way of checking leadership that may not work on all devices.
-            // Leader only if it is the one with same IP address as the server, or a zero IP address.
-            if (localAddress.equals(leaderAddress)) {
-                Log.d(TAG, "Leader == Local Address");
+            if (Boolean.TRUE.equals(forceLeader)) {
                 isLeader = true;
-            } else if (localAddress.equals(InetAddress.getByName("0.0.0.0"))) {
-//              Log.d(TAG, "Leader == 0.0.0.0");
-                // TODO: hotspot patch
-                isLeader = true;
+                leaderAddress = localAddress;
+            } else if (explicitLeaderAddress != null) {
+                isLeader = false;
+                leaderAddress = explicitLeaderAddress;
+            } else {
+                leaderAddress = networkHelper.getHotspotServerAddress();
+                if (localAddress.equals(leaderAddress)
+                        || localAddress.isLoopbackAddress()
+                        || localAddress.equals(InetAddress.getByName("0.0.0.0"))
+                        || leaderAddress.equals(InetAddress.getByName("0.0.0.0"))) {
+                    Log.d(TAG, "Leader == Local Address (or standalone/offline)");
+                    isLeader = true;
+                }
             }
-//        isLeader = true;
 
             Log.w(
                     TAG,
@@ -173,6 +191,17 @@ public class SoftwareSyncController implements Closeable {
                     context.set2aAndUpdatePreview(sensorExposureNs, sensorSensitivity);
                 });
 
+        sharedRpcs.put(
+                METHOD_SET_FPS,
+                payload -> {
+                    try {
+                        int fps = Integer.parseInt(payload.trim());
+                        context.runOnUiThread(() -> context.applyTargetFps(fps, false));
+                    } catch (NumberFormatException e) {
+                        Log.w(TAG, "Invalid FPS payload: " + payload);
+                    }
+                });
+
         if (isLeader) {
             // Leader.
             long initTimeNs = TimeUtils.millisToNanos(System.currentTimeMillis());
@@ -183,6 +212,7 @@ public class SoftwareSyncController implements Closeable {
             leaderRpcs.put(SyncConstants.METHOD_MSG_SYNCING, payload -> updateClientsUI());
             leaderRpcs.put(SyncConstants.METHOD_MSG_OFFSET_UPDATED, payload -> updateClientsUI());
             softwareSync = new SoftwareSyncLeader(name, initTimeNs, localAddress, leaderRpcs);
+            lanDiscoveryHelper.startBroadcasting(localAddress, name);
         } else {
             // Client.
             Map<Integer, RpcCallback> clientRpcs = new HashMap<>(sharedRpcs);
@@ -190,12 +220,12 @@ public class SoftwareSyncController implements Closeable {
                     SyncConstants.METHOD_MSG_WAITING_FOR_LEADER,
                     payload ->
                             context.runOnUiThread(
-                                    () -> statusView.setText(softwareSync.getName() + ": Waiting for Leader")));
+                                    () -> statusView.setText("从机 " + softwareSync.getName() + "：等待主机连接...")));
             clientRpcs.put(
                     SyncConstants.METHOD_MSG_SYNCING,
                     payload ->
                             context.runOnUiThread(
-                                    () -> statusView.setText(softwareSync.getName() + ": Waiting for Sync")));
+                                    () -> statusView.setText("从机 " + softwareSync.getName() + "：正在同步时钟...")));
             clientRpcs.put(
                     METHOD_START_FOCUS,
                     payload -> {
@@ -269,27 +299,38 @@ public class SoftwareSyncController implements Closeable {
                     });
 
             clientRpcs.put(
+                    METHOD_SYNC_LAST_VIDEO_TO_LEADER,
+                    payload -> {
+                        Log.v(TAG, "Leader requested last video sync");
+                        context.runOnUiThread(
+                                () -> context.uploadLastVideoToLeader()
+                        );
+                    });
+
+            clientRpcs.put(
                     SyncConstants.METHOD_MSG_OFFSET_UPDATED,
                     payload ->
                             context.runOnUiThread(
                                     () ->
                                             statusView.setText(
                                                     String.format(
-                                                            "Client %s\n-Synced to Leader %s",
+                                                            "从机 %s\n已同步至主机 %s",
                                                             softwareSync.getName(), softwareSync.getLeaderAddress()))));
             softwareSync = new SoftwareSyncClient(name, localAddress, leaderAddress, clientRpcs);
         }
 
         if (isLeader) {
+            final String ipStr = (localAddress != null && !localAddress.isLoopbackAddress())
+                    ? localAddress.getHostAddress() : "单机";
             context.runOnUiThread(
                     () -> {
-                        statusView.setText("Leader : " + softwareSync.getName());
+                        statusView.setText("主机：" + softwareSync.getName() + " (" + ipStr + ")");
                         statusView.setTextColor(Color.rgb(0, 139, 0)); // Dark green.
                     });
         } else {
             context.runOnUiThread(
                     () -> {
-                        statusView.setText("Client : " + softwareSync.getName());
+                        statusView.setText("从机：" + softwareSync.getName());
                         statusView.setTextColor(Color.rgb(0, 0, 139)); // Dark blue.
                     });
         }
@@ -307,15 +348,15 @@ public class SoftwareSyncController implements Closeable {
                 () -> {
                     StringBuilder msg = new StringBuilder();
                     msg.append(
-                            String.format("Leader %s: %d clients.\n", softwareSync.getName(), clientCount));
+                            String.format("主机 %s：已连接 %d 台从机\n", softwareSync.getName(), clientCount));
                     for (Entry<InetAddress, ClientInfo> entry : leader.getClients().entrySet()) {
                         ClientInfo client = entry.getValue();
                         if (client.syncAccuracy() == 0) {
-                            msg.append(String.format("-Client %s: syncing...\n", client.name()));
+                            msg.append(String.format("-从机 %s：同步中...\n", client.name()));
                         } else {
                             msg.append(
                                     String.format(
-                                            "-Client %s: %.2f ms sync\n", client.name(), client.syncAccuracy() / 1e6));
+                                            "-从机 %s：同步误差 %.2f ms\n", client.name(), client.syncAccuracy() / 1e6));
                         }
                     }
                     statusView.setText(msg.toString());
@@ -325,6 +366,7 @@ public class SoftwareSyncController implements Closeable {
     @Override
     public void close() {
         Log.w(TAG, "close SoftwareSyncController");
+        lanDiscoveryHelper.close();
         if (softwareSync != null) {
             try {
                 softwareSync.close();
@@ -333,6 +375,44 @@ public class SoftwareSyncController implements Closeable {
             }
             softwareSync = null;
         }
+    }
+
+    public String getLocalIpString() {
+        if (localIpAddress != null && !localIpAddress.isLoopbackAddress()) {
+            return localIpAddress.getHostAddress();
+        }
+        return "未连接";
+    }
+
+    public String getLatencyDisplayText() {
+        if (softwareSync == null) {
+            return "--";
+        }
+        if (isLeader && softwareSync instanceof SoftwareSyncLeader) {
+            Map<InetAddress, ClientInfo> clients = ((SoftwareSyncLeader) softwareSync).getClients();
+            if (clients.isEmpty()) {
+                return "等待从机";
+            }
+            double sumMs = 0;
+            int count = 0;
+            for (ClientInfo client : clients.values()) {
+                if (client.syncAccuracy() > 0) {
+                    sumMs += client.syncAccuracy() / 1e6;
+                    count++;
+                }
+            }
+            if (count > 0) {
+                return String.format(java.util.Locale.getDefault(), "%.2f ms", sumMs / count);
+            }
+            return "同步中...";
+        } else if (!isLeader && softwareSync instanceof SoftwareSyncClient) {
+            double rttMs = ((SoftwareSyncClient) softwareSync).getLastRttMs();
+            if (rttMs >= 0) {
+                return String.format(java.util.Locale.getDefault(), "%.2f ms", rttMs);
+            }
+            return "连接中...";
+        }
+        return "--";
     }
 
     private String lastFourSerial() {

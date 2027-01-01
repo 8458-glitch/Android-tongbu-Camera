@@ -28,8 +28,8 @@ public final class Constants {
    */
   public static final long FUTURE_TRIGGER_DELAY_NS = TimeUtils.millisToNanos(500);
 
-  /* Set at least one of {SAVE_YUV, SAVE_RAW} to true to save any data. */
-  public static final boolean SAVE_YUV = true;
+  /* Disabled for video-only mode so 1080p YUV ImageReader doesn't throttle Camera2 to 30fps. */
+  public static final boolean SAVE_YUV = false;
 
   // TODO: Implement saving ImageFormat.RAW10 to DNG.
   // DngCreator works with ImageFormat.RAW_SENSOR but it is slow and power-hungry.

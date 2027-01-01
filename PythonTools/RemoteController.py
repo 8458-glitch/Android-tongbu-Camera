@@ -159,10 +159,10 @@ class RemoteController(object):
 
     def parseStatusInfo(self, status: str) -> None:
         """Extract the leader ID from the status text."""
-        # E.g.: "Leader b308: 0 clients."
-        pattern = "^Leader ([0-9a-f][0-9a-f][0-9a-f][0-9a-f]).*"
+        # E.g.: "Leader b308: 0 clients." or "主机 b308：已连接 0 台从机"
+        pattern = "^(?:Leader|主机) ([0-9a-f][0-9a-f][0-9a-f][0-9a-f]).*"
         # Alternative pattern, when there are no clients.
-        pattern2 = "^Leader : ([0-9a-f][0-9a-f][0-9a-f][0-9a-f])"
+        pattern2 = "^(?:Leader : |主机：)([0-9a-f][0-9a-f][0-9a-f][0-9a-f])"
         res = re.match(pattern=pattern, string=status)
         res2 = re.match(pattern=pattern2, string=status)
 

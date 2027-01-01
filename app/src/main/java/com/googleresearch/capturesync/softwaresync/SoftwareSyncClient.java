@@ -62,6 +62,9 @@ public class SoftwareSyncClient extends SoftwareSyncBase {
 
   private long lastLeaderOffsetResponseTimeNs;
 
+  private volatile long lastHeartbeatSentNs = 0;
+  private volatile double lastRttMs = -1.0;
+
   private SntpListener sntpThread;
 
   public SoftwareSyncClient(
@@ -86,7 +89,11 @@ public class SoftwareSyncClient extends SoftwareSyncBase {
         SyncConstants.METHOD_HEARTBEAT_ACK,
         payload -> {
           // Leader responded to heartbeat. update last response and change sync status as needed.
-          lastLeaderResponseTimeNs = localClock.read();
+          long nowNs = localClock.read();
+          lastLeaderResponseTimeNs = nowNs;
+          if (lastHeartbeatSentNs > 0 && nowNs >= lastHeartbeatSentNs) {
+            lastRttMs = (nowNs - lastHeartbeatSentNs) / 1_000_000.0;
+          }
           Log.v(TAG, "Heartbeat acknowledge received from leader.");
           updateState();
         });
@@ -145,7 +152,12 @@ public class SoftwareSyncClient extends SoftwareSyncBase {
     }
 
     // Send heartbeat RPC to leader, expecting a METHOD_HEARTBEAT_ACK rpc back from leader.
+    lastHeartbeatSentNs = localClock.read();
     sendRpc(SyncConstants.METHOD_HEARTBEAT, heartbeatMsg, getLeaderAddress());
+  }
+
+  public double getLastRttMs() {
+    return lastRttMs;
   }
 
   /**

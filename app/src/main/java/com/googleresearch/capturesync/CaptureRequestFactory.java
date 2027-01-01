@@ -38,6 +38,7 @@ import static android.hardware.camera2.CaptureRequest.SENSOR_SENSITIVITY;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CaptureRequest;
+import android.util.Range;
 import android.view.Surface;
 import android.widget.Toast;
 
@@ -65,18 +66,38 @@ public class CaptureRequestFactory {
           int sensorSensitivity,
           boolean wantAutoExp, boolean enableFocus)
           throws CameraAccessException {
+    return makePreview(
+            viewfinderSurface, imageSurfaces, sensorExposureTimeNs, sensorSensitivity, wantAutoExp, enableFocus, 30);
+  }
 
-    CaptureRequest.Builder builder = device.createCaptureRequest(TEMPLATE_PREVIEW);
+  public CaptureRequest.Builder makePreview(
+          Surface viewfinderSurface,
+          List<Surface> imageSurfaces,
+          long sensorExposureTimeNs,
+          int sensorSensitivity,
+          boolean wantAutoExp, boolean lockFocus, int targetFps)
+          throws CameraAccessException {
+
+    CaptureRequest.Builder builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+    long frameDurationNs = 1_000_000_000L / Math.max(1, targetFps);
     if (wantAutoExp) {
       builder.set(CONTROL_AE_MODE, CONTROL_AWB_MODE_AUTO);
     } else {
       // Manually set exposure and sensitivity using UI sliders on the leader.
       builder.set(CONTROL_AE_MODE, CONTROL_AE_MODE_OFF);
-      builder.set(SENSOR_EXPOSURE_TIME, sensorExposureTimeNs);
+      long clampedExposureNs = Math.min(sensorExposureTimeNs, frameDurationNs);
+      builder.set(SENSOR_EXPOSURE_TIME, clampedExposureNs);
       builder.set(SENSOR_SENSITIVITY, sensorSensitivity);
+      builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs);
     }
-    builder.set(CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_CANCEL);
-    builder.set(CONTROL_AF_MODE, CONTROL_AF_MODE_OFF);
+    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(targetFps, targetFps));
+    if (lockFocus) {
+      builder.set(CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_CANCEL);
+      builder.set(CONTROL_AF_MODE, CONTROL_AF_MODE_OFF);
+    } else {
+      // Default to continuous video autofocus when not locked.
+      builder.set(CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+    }
     // Auto white balance used, these could be locked and sent from the leader instead.
     builder.set(CONTROL_AWB_MODE, CONTROL_AWB_MODE_AUTO);
 
@@ -103,9 +124,10 @@ public class CaptureRequestFactory {
           List<Surface> imageSurfaces,
           long sensorExposureTimeNs,
           int sensorSensitivity,
-          boolean wantAutoExp, boolean enableFocus)
+          boolean wantAutoExp, boolean enableFocus, int targetFps)
           throws CameraAccessException {
-    CaptureRequest.Builder builder = makePreview(viewfinderSurface, imageSurfaces, sensorExposureTimeNs, sensorSensitivity, wantAutoExp, enableFocus);
+    CaptureRequest.Builder builder = makePreview(
+            viewfinderSurface, imageSurfaces, sensorExposureTimeNs, sensorSensitivity, wantAutoExp, enableFocus, targetFps);
     // Add recorder surface
     if (recorderSurface != null) {
       builder.addTarget(recorderSurface);
@@ -115,9 +137,10 @@ public class CaptureRequestFactory {
 
 
   public CaptureRequest.Builder makeFrameInjectionRequest(
-          long desiredExposureTimeNs, List<Surface> imageSurfaces) throws CameraAccessException {
+          long desiredExposureTimeNs, Surface viewfinderSurface, List<Surface> imageSurfaces)
+          throws CameraAccessException {
 
-    CaptureRequest.Builder builder = device.createCaptureRequest(TEMPLATE_PREVIEW);
+    CaptureRequest.Builder builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
     builder.set(CONTROL_MODE, CONTROL_MODE_AUTO);
     builder.set(CONTROL_AE_MODE, CONTROL_AE_MODE_OFF);
     builder.set(SENSOR_EXPOSURE_TIME, desiredExposureTimeNs);
@@ -127,6 +150,9 @@ public class CaptureRequestFactory {
     // {@code frame duration ~ exposure + variable overhead}. However setting frame duration may not
     // be supported on many android devices, so we use exposure time here.
 
+    if (viewfinderSurface != null) {
+      builder.addTarget(viewfinderSurface);
+    }
     List<Integer> targetIndices = new ArrayList<>();
     for (int i = 0; i < imageSurfaces.size(); i++) {
       builder.addTarget(imageSurfaces.get(i));

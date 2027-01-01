@@ -2,32 +2,45 @@
 <resources>
 
     <!-- Synchronized simplecamera2 app. [CHAR_LIMIT=80] -->
-    <string name="app_name">RecSync</string>
-    <!-- Request synchronized still. [CHAR_LIMIT=80] -->
-    <string name="action_capture_still">Record video</string>
+    <string name="app_name">同步录像</string>
+    <!-- Request synchronized still/video. [CHAR_LIMIT=80] -->
+    <string name="action_capture_still">开始录像</string>
+    <string name="action_stop_capture">停止录像</string>
+    <!-- Request calculate period. [CHAR_LIMIT=80] -->
+    <string name="action_get_period">计算帧周期</string>
     <!-- Request phase alignment. [CHAR_LIMIT=80] -->
-    <string name="action_phase_align">Align Phases</string>
+    <string name="action_phase_align">相位对齐</string>
+    <!-- LAN pairing button. [CHAR_LIMIT=80] -->
+    <string name="action_lan_pair">局域网配对</string>
+    <!-- FPS selection button. [CHAR_LIMIT=80] -->
+    <string name="action_fps_setting">帧率设置：30 fps</string>
+    <!-- Camera position name button. [CHAR_LIMIT=80] -->
+    <string name="action_camera_name">机位名称：未命名</string>
+    <!-- Autofocus toggle. [CHAR_LIMIT=80] -->
+    <string name="action_start_autofocus">恢复自动对焦</string>
+    <string name="action_stop_autofocus">锁定焦距</string>
     <!-- Request send 2A values. [CHAR_LIMIT=80] -->
-    <string name="action_send_2a">Align 2A</string>
+    <string name="action_send_2a">同步曝光与感光度</string>
 
     <!-- Status text. [CHAR_LIMIT=80] -->
-    <string name="status_text_uninitialized">RecSync Android</string>
+    <string name="status_text_uninitialized">多机位同步相机</string>
+    <string name="status_text_softwaresync">同步状态：初始化中...</string>
     <!-- Status text for current phase. [CHAR_LIMIT=80] -->
-    <string name="status_text_phase">Phase</string>
+    <string name="status_text_phase">相位误差：--</string>
     <!-- Slider text for exposure. [CHAR_LIMIT=80] -->
-    <string name="status_text_exposure">Exposure:</string>
+    <string name="status_text_exposure">快门速度：</string>
     <!-- Slider text for sensitivity. [CHAR_LIMIT=80] -->
-    <string name="status_text_sensitivity">Sensitivity:</string>
+    <string name="status_text_sensitivity">感光度 (ISO)：</string>
 
     <!-- No permissions. [CHAR_LIMIT=80] -->
-    <string name="error_msg_no_permission">You must grant camera, read, and write permissions</string>
+    <string name="error_msg_no_permission">请授予相机和存储读写权限</string>
     <!-- Can't open Camera2. [CHAR_LIMIT=80] -->
-    <string name="error_msg_cant_open_camera2">Failed to open Camera2 service</string>
+    <string name="error_msg_cant_open_camera2">无法打开 Camera2 相机服务</string>
     <!-- No viewfinder frame. [CHAR_LIMIT=80] -->
-    <string name="error_msg_no_viewfinder_frame">Failed to capture viewfinder frame</string>
+    <string name="error_msg_no_viewfinder_frame">无法获取取景预览画面</string>
     <!-- No image outputs. [CHAR_LIMIT=80] -->
-    <string name="error_msg_no_outputs">No image outputs chosen</string>
+    <string name="error_msg_no_outputs">未选择图像输出</string>
     <!-- Buffers. [CHAR_LIMIT=80] -->
-    <string name="pref_buffer_settings">Buffers</string>
+    <string name="pref_buffer_settings">缓冲区</string>
 
 </resources>
